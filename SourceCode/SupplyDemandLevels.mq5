@@ -5,9 +5,8 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright 2024, Trading-MQL5-Hub"
 #property link      "https://www.mql5.com"
-#property version   "2.00"
-#property description "Institutional Supply & Demand Indicator"
-#property description "Identifies RBR, DBD, DBR, RBD patterns with Structure Breaks"
+#property version   "3.20"
+#property description "Strict Institutional Supply & Demand (Cleanup Mode)"
 #property indicator_chart_window
 #property indicator_buffers 2
 #property indicator_plots   0
@@ -26,66 +25,78 @@ enum ENUM_ZONE_STATE
 //| INPUT PARAMETERS                                                 |
 //+------------------------------------------------------------------+
 input group "=== Timeframe Settings ==="
-input ENUM_TIMEFRAMES InpTimeframe    = PERIOD_CURRENT; // Detection Timeframe (Current)
+input ENUM_TIMEFRAMES InpTimeframe    = PERIOD_M30;     // Detection Timeframe (Target: M30)
 input int             InpMaxBars      = 2000;           // Max Bars to Scan
 
-input group "=== Base Logic ==="
-input int             InpBaseMin      = 1;              // Min Base Candles (Relaxed to 1)
-input int             InpBaseMax      = 6;              // Max Base Candles
-input double          InpBaseBodyPct  = 80.0;           // Max Body % (Relaxed to 80%)
+input group "=== Strict Impulse Logic ==="
+input double          InpImpulseMult  = 1.5;            // Min Range vs ATR (x1.5 Strong)
+input int             InpImpulseCons  = 1;              // Consecutive Big Candles (Min 1 or 2)
 
-input group "=== Impulse Logic ==="
-input int             InpATRPeriod    = 14;             // ATR Period
-input double          InpImpulseMult  = 0.5;            // Impulse vs ATR (Relaxed to 0.5)
-input int             InpImpulseBars  = 1;              // Min Impulse Candles (Relaxed to 1)
+input group "=== Base Accumulation ==="
+input int             InpBaseMin      = 2;              // Min Base Candles (Consolidation)
+input int             InpBaseMax      = 10;             // Max Base Candles (Tightness)
+input double          InpBaseBodyPct  = 50.0;           // Max Body Size % (Compression)
 
 input group "=== Structure Logic ==="
-input int             InpBOSLookback  = 3;              // Structure Lookback (Relaxed to 3)
+input int             InpBOSLookback  = 20;             // Swing Lookback (Structure Break)
 
 input group "=== Zone Management ==="
-input int             InpMaxZones     = 50;             // Max Active Zones (Increased)
-input bool            InpRemoveTested = false;          // Remove Tested Zones? (False=Fade)
+input int             InpMaxZones     = 2;              // Max Zones Per Type (Recent Only)
+input bool            InpRemoveTested = false;          // Remove Tested Zones?
 input color           InpColorSupply  = clrCrimson;     // Supply Color
-input color           InpColorDemand  = clrCornflowerBlue; // Demand Color
-input int             InpAlphaFresh   = 180;            // Fresh Zone Opacity
-input int             InpAlphaTested  = 60;             // Tested Zone Opacity
+input color           InpColorDemand  = clrDodgerBlue;  // Demand Color
+input int             InpAlpha        = 255;            // Transparency (Simulated via Fill)
+
+input group "=== Debugging ==="
+input bool            InpDebugMode    = true;           // Enable Debug Logs & Arrows
 
 //+------------------------------------------------------------------+
 //| Global Variables                                                 |
 //+------------------------------------------------------------------+
-string Prefix = "ISD_"; // Institutional Supply Demand
+// Prefix structure: SDZ_ + Symbol + Timeframe + _
+// Example: SDZ_EURUSD_M30_
+string Prefix = "SDZ_"; 
 int    g_handleATR = INVALID_HANDLE;
-double g_atrBuffer[];
 datetime g_lastAnalysis = 0;
 
 //+------------------------------------------------------------------+
 //| Custom indicator initialization function                         |
 //+------------------------------------------------------------------+
 int OnInit()
-  {
-   // Initialize ATR Indicator for the requested timeframe
-   g_handleATR = iATR(_Symbol, InpTimeframe, InpATRPeriod);
+{
+   // Initialize ATR
+   g_handleATR = iATR(_Symbol, InpTimeframe, 14);
    if(g_handleATR == INVALID_HANDLE)
    {
-      Print("Failed to create ATR handle");
+      Print("Error: Failed to create ATR handle");
       return(INIT_FAILED);
    }
 
-   // Unique Prefix for multiple Timeframes on one chart
+   // Robust Prefix Creation
    string tf = EnumToString(InpTimeframe);
-   Prefix = "ISD_" + StringSubstr(tf, 7) + "_";
+   // Remove "PERIOD_" if present for cleaner name
+   StringReplace(tf, "PERIOD_", "");
+   
+   Prefix = "SDZ_" + _Symbol + "_" + tf + "_";
+   
+   // 1) Cleanup existing objects on Init
+   ObjectsDeleteAll(0, Prefix);
+   ObjectsDeleteAll(0, Prefix + "Db_"); // Delete debugs matching prefix
    
    return(INIT_SUCCEEDED);
-  }
+}
 
 //+------------------------------------------------------------------+
 //| Custom indicator deinitialization function                       |
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
-  {
+{
    IndicatorRelease(g_handleATR);
+   
+   // 2) Cleanup ALL objects on Deinit
    ObjectsDeleteAll(0, Prefix);
-  }
+   ObjectsDeleteAll(0, Prefix + "Db_");
+}
 
 //+------------------------------------------------------------------+
 //| Custom indicator iteration function                              |
@@ -100,288 +111,252 @@ int OnCalculate(const int rates_total,
                 const long &tick_volume[],
                 const long &volume[],
                 const int &spread[])
-  {
-   // 1. Check for New Bar on the TARGET timeframe
+{
+   // Check for New Bar on Target Timeframe
    datetime currentBarTime = iTime(_Symbol, InpTimeframe, 0);
-   if(currentBarTime == 0) return(prev_calculated); // Wait for data
+   if(currentBarTime == 0) return(prev_calculated);
    
-   // Run analysis only when HTF bar changes or first run
+   // Run analysis only when HTF bar changes OR first run
+   // Force run if prev_calculated == 0 (recompile/init)
    if(g_lastAnalysis != currentBarTime || prev_calculated == 0)
    {
-      ScanMarkets();
+      ScanMarketsStrict();
       g_lastAnalysis = currentBarTime;
    }
    
-   // 2. Continuous Check: Mitigation (Price touching zone)
-   // This runs every tick on current chart to update status immediately
+   // Continuous Mitigation Check (Every tick)
    CheckMitigation();
    
    return(rates_total);
-  }
+}
 
 //+------------------------------------------------------------------+
-//| Main Scanning Logic                                              |
+//| CORE LOGIC: Strict Impulse-First Scan                            |
 //+------------------------------------------------------------------+
-void ScanMarkets()
+void ScanMarketsStrict()
 {
-   // Get HTF Data
+   if(InpDebugMode) Print("=== Starting CLEAN Scan ===");
+
+   // 1. Get Data
    MqlRates rates[];
-   ArraySetAsSeries(rates, true);
-   int limit = InpMaxBars;
+   ArraySetAsSeries(rates, true); // Index 0 is Newest
    
-   int copied = CopyRates(_Symbol, InpTimeframe, 0, limit, rates);
-   if(copied < InpBOSLookback + 10) 
-   {
-      PrintFormat("Waiting for data: Copied %d/%d bars for %s", copied, InpBOSLookback+10, EnumToString(InpTimeframe));
-      return;
-   }
-   
-   // Get ATR Data
    double atr[];
    ArraySetAsSeries(atr, true);
-   if(CopyBuffer(g_handleATR, 0, 0, limit, atr) <= 0) 
-   {
-      Print("Waiting for ATR data...");
-      return;
-   }
    
-   // Clean Up & Re-Scan
+   int limit = InpMaxBars;
+   if(CopyRates(_Symbol, InpTimeframe, 0, limit, rates) < limit) return;
+   if(CopyBuffer(g_handleATR, 0, 0, limit, atr) < limit) return;
+   
+   // 3) DELETE OLD OBJECTS BEFORE REDRAWING
    ObjectsDeleteAll(0, Prefix);
+   ObjectsDeleteAll(0, Prefix + "Db_"); 
    
-   int supplyCount = 0;
-   int demandCount = 0;
-   int impulseCount = 0;
-   int baseCount = 0;
+   if(InpDebugMode) PrintFormat("Objects Cleared. ATR[0]: %.5f", atr[0]);
    
-   PrintFormat("Starting Scan on %s %s. Bars: %d", _Symbol, EnumToString(InpTimeframe), copied);
+   int supplyFound = 0;
+   int demandFound = 0;
    
-   for(int i = 2; i < copied - InpBOSLookback; i++)
+   // 4. SCAN LOOP (Recent -> Past)
+   for(int i = 1; i < limit - InpBOSLookback - 10; i++)
    {
-      if(supplyCount >= InpMaxZones && demandCount >= InpMaxZones) break;
+      if(supplyFound >= InpMaxZones && demandFound >= InpMaxZones) break;
       
-      // 1. Check Impulse Candles
-      if(!IsImpulse(rates[i], atr[i])) continue;
-      if(InpImpulseBars > 1 && !IsImpulse(rates[i-1], atr[i-1])) continue;
+      // --- FILTER 1: IMPULSE DISPLACEMENT ---
+      bool isBullish = (rates[i].close > rates[i].open);
+      bool validImpulse = true;
+      double avgImpulseRange = 0;
       
-      impulseCount++;
+      for(int c = 0; c < InpImpulseCons; c++)
+      {
+         int idx = i - c; 
+         if(idx < 0) { validImpulse = false; break; } 
+         
+         double range = rates[idx].high - rates[idx].low;
+         bool candleBull = (rates[idx].close > rates[idx].open);
+         
+         if(candleBull != isBullish) { validImpulse = false; break; }
+         if(range < atr[i] * InpImpulseMult) { validImpulse = false; break; }
+         
+         avgImpulseRange += range;
+      }
       
-      // Determine Direction (Impulse [i] is the start (oldest of impulse pair? No, i is older than i-1? 
-      // Series: 0=New, 1=Old. 
-      // If we breakout, usually index 'i' is the candle that breaks out. 
-      // Wait. If i is the breakout candle, and base is i+1...
-      // Then i must be NEWER than i+1. (Lower index).
-      // So Impulse is at i. Base is at i+1.
+      if(!validImpulse) continue;
       
-      bool isBullish = (rates[i].close > rates[i].open); // Green candle
+      // Debug Arrow
+      if(InpDebugMode) 
+      {
+         CreateDebugArrow(rates[i].time, isBullish ? rates[i].low : rates[i].high, isBullish);
+      }
       
-      // 2. Identify Base [i+1 ... i+k]
-      int baseStart = i + 1; 
+      // --- FILTER 2: BASE ACCUMULATION ---
+      int baseStart = i + 1;
       int baseEnd = -1;
-      
       double baseHigh = -DBL_MAX;
       double baseLow  = DBL_MAX;
       
       for(int k = 0; k < InpBaseMax; k++)
       {
          int idx = baseStart + k;
-         if(idx >= copied) break;
+         if(idx >= limit) break;
          
-         if(!IsBaseCandle(rates[idx])) break;
+         double range = rates[idx].high - rates[idx].low;
+         double body  = MathAbs(rates[idx].close - rates[idx].open);
+         double pct   = (range > 0) ? (body/range)*100.0 : 0;
          
-         baseEnd = idx;
-         if(rates[idx].high > baseHigh) baseHigh = rates[idx].high;
-         if(rates[idx].low < baseLow)   baseLow  = rates[idx].low;
+         // Base Rules:
+         bool isSmall = (range < atr[idx] * 0.9) || (pct <= InpBaseBodyPct && range < atr[idx]*1.3);
+         
+         if(isSmall)
+         {
+            baseEnd = idx;
+            if(rates[idx].high > baseHigh) baseHigh = rates[idx].high;
+            if(rates[idx].low < baseLow)   baseLow  = rates[idx].low;
+         }
+         else
+         {
+            break; 
+         }
       }
+      
+      if(baseEnd == -1) continue;
       
       int baseLen = (baseEnd - baseStart) + 1;
-      if(baseLen < InpBaseMin) continue; 
+      if(baseLen < InpBaseMin) continue;
       
-      baseCount++;
+      // --- FILTER 3: STRUCTURE BREAK ---
+      bool structureBroken = false;
+      int lookbackIdx = baseEnd + 1;
       
-      // 3. Structure Break
-      if(isBullish) // Potential Demand (RBR or DBR)
+      if(isBullish) // Target: Demand
       {
-         double prevHigh = -DBL_MAX;
-         for(int b = 1; b <= InpBOSLookback; b++)
+         double swingHigh = -DBL_MAX;
+         for(int s = 0; s < InpBOSLookback; s++)
          {
-             if(baseEnd + b >= copied) break;
-             if(rates[baseEnd+b].high > prevHigh) prevHigh = rates[baseEnd+b].high;
+            if(lookbackIdx + s >= limit) break;
+            if(rates[lookbackIdx+s].high > swingHigh) swingHigh = rates[lookbackIdx+s].high;
          }
          
-         double impulseHigh = rates[i].high; 
-         // Check i-1 too if it's part of impulse? 
-         // If InpImpulseBars=2, then i and i-1 are impulse. The high of the move is likely at i-1 (newer).
-         if(InpImpulseBars > 1) impulseHigh = MathMax(impulseHigh, rates[i-1].high);
+         double impulsePeak = -DBL_MAX;
+         for(int c=0; c<InpImpulseCons; c++) impulsePeak = MathMax(impulsePeak, rates[i-c].high);
          
-         if(impulseHigh > prevHigh)
+         if(swingHigh > 0 && impulsePeak > swingHigh) structureBroken = true;
+         
+         if(structureBroken && demandFound < InpMaxZones)
          {
-            if(demandCount < InpMaxZones)
-            {
-               CreateZone(rates[baseEnd].time, baseHigh, baseLow, true, rates[i].time);
-               demandCount++;
-            }
+            CreateZone(rates[baseEnd].time, baseHigh, baseLow, true, rates[baseEnd].time); 
+            demandFound++;
          }
       }
-      else // Supply
+      else // Target: Supply
       {
-         double prevLow = DBL_MAX;
-         for(int b = 1; b <= InpBOSLookback; b++)
+         double swingLow = DBL_MAX;
+         for(int s = 0; s < InpBOSLookback; s++)
          {
-             if(baseEnd + b >= copied) break;
-             if(rates[baseEnd+b].low < prevLow) prevLow = rates[baseEnd+b].low;
+            if(lookbackIdx + s >= limit) break;
+            if(rates[lookbackIdx+s].low < swingLow) swingLow = rates[lookbackIdx+s].low;
          }
          
-         double impulseLow = rates[i].low;
-         if(InpImpulseBars > 1) impulseLow = MathMin(impulseLow, rates[i-1].low);
+         double impulsePeak = DBL_MAX;
+         for(int c=0; c<InpImpulseCons; c++) impulsePeak = MathMin(impulsePeak, rates[i-c].low);
          
-         if(impulseLow < prevLow)
+         if(swingLow < DBL_MAX && impulsePeak < swingLow) structureBroken = true;
+         
+         if(structureBroken && supplyFound < InpMaxZones)
          {
-            if(supplyCount < InpMaxZones)
-            {
-               CreateZone(rates[baseEnd].time, baseHigh, baseLow, false, rates[i].time);
-               supplyCount++;
-            }
+            CreateZone(rates[baseEnd].time, baseHigh, baseLow, false, rates[baseEnd].time);
+            supplyFound++;
          }
       }
       
-      i = baseEnd; 
+      // Jump i to avoid inside-base scanning
+      if(baseEnd > i) i = baseEnd;
    }
    
-   PrintFormat("Scan Done. Found %d Impulse, %d Bases -> %d Supply, %d Demand", impulseCount, baseCount, supplyCount, demandCount);
+   ChartRedraw(0);
 }
 
 //+------------------------------------------------------------------+
-//| Helpers                                                          |
+//| Visuals                                                          |
 //+------------------------------------------------------------------+
-bool IsBaseCandle(const MqlRates &rate)
+void CreateZone(datetime t1, double top, double bottom, bool isDemand, datetime timeID)
 {
-   double range = rate.high - rate.low;
-   if(range == 0) return true; // Doji
-   
-   double body = MathAbs(rate.close - rate.open);
-   double pct = (body / range) * 100.0;
-   
-   return (pct <= InpBaseBodyPct);
-}
-
-bool IsImpulse(const MqlRates &rate, double atr)
-{
-   double range = rate.high - rate.low;
-   if(atr <= 0) return false;
-   
-   return (range >= atr * InpImpulseMult);
-}
-
-void CreateZone(datetime t1, double price1, double price2, bool isDemand, datetime impulseTime)
-{
-   string name = Prefix + (isDemand ? "Dem_" : "Sup_") + TimeToString(t1);
-   
+   string name = Prefix + (isDemand ? "Dem_" : "Sup_") + TimeToString(timeID);
    if(ObjectFind(0, name) >= 0) return;
    
-   // Initial Draw: Base Width -> Extended Infinite? 
-   // Logic implies extending until broken.
-   // We draw from t1 (Oldest base candle) to Future
+   // Draw Rectangle
+   datetime tEnd = TimeCurrent() + PeriodSeconds(InpTimeframe) * 50; 
+   ObjectCreate(0, name, OBJ_RECTANGLE, 0, t1, top, tEnd, bottom);
    
-   ObjectCreate(0, name, OBJ_RECTANGLE, 0, t1, price1, t1 + PeriodSeconds(InpTimeframe)*10, price2);
-   
-   // Set Visuals
    ObjectSetInteger(0, name, OBJPROP_COLOR, isDemand ? InpColorDemand : InpColorSupply);
-   ObjectSetInteger(0, name, OBJPROP_FILL, true);
-   ObjectSetInteger(0, name, OBJPROP_BACK, true);
-   ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, true);
+   ObjectSetInteger(0, name, OBJPROP_FILL, true); 
+   ObjectSetInteger(0, name, OBJPROP_BACK, true); 
    ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, true);
    
-   // Store metadata in description for later management
-   string desc = StringFormat("%s|%f|%f", (isDemand?"D":"S"), price1, price2);
-   ObjectSetString(0, name, OBJPROP_TEXT, desc);
-   ObjectSetString(0, name, OBJPROP_TOOLTIP, (isDemand ? "Demand (Fresh)" : "Supply (Fresh)"));
-   
-   // Color Update for Fresh
-   ColorZone(name, true, false);
+   string txt = isDemand ? "DEMAND (Accumulation)" : "SUPPLY (Distribution)";
+   ObjectSetString(0, name, OBJPROP_TOOLTIP, txt);
+   ObjectSetString(0, name, OBJPROP_TEXT, isDemand ? "D" : "S");
 }
 
-void ColorZone(string name, bool isDemand, bool isTested)
+void CreateDebugArrow(datetime time, double price, bool isBullish)
 {
-   color clr = isDemand ? InpColorDemand : InpColorSupply;
-   int alpha = isTested ? InpAlphaTested : InpAlphaFresh;
-   
-   // MT5 supports alpha in colors using ColorToARGB usually, but for standard objects, 
-   // Fill color is strictly the set color. 
-   // We can't easily do transparency on standard Rects without CCanvas/Bitmaps or just strict colors.
-   // However, we can simulate 'faded' by just changing the fill color to a lighter variant if possible,
-   // OR just relying on the logic 'Tested = Dimmer'. 
-   // Since we can't do true alpha programmatically on OBJ_RECTANGLE easily in standard non-canvas,
-   // We will just leave the color as is. 
-   
-   // Actually, we can unfill it? Or just keep it.
-   // Let's just track state via Tooltip.
-   
-   if(isTested)
-   {
-      ObjectSetString(0, name, OBJPROP_TOOLTIP, isDemand ? "Demand (Mitigated)" : "Supply (Mitigated)");
-      ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_DOT); // Change border to dot when tested
-   }
+    string name = Prefix + "Db_" + TimeToString(time);
+    ENUM_OBJECT type = isBullish ? OBJ_ARROW_UP : OBJ_ARROW_DOWN;
+    
+    if(ObjectFind(0, name) >= 0) return;
+    
+    ObjectCreate(0, name, type, 0, time, price);
+    
+    if(isBullish) ObjectSetDouble(0, name, OBJPROP_PRICE, price - 0.0005); 
+    else          ObjectSetDouble(0, name, OBJPROP_PRICE, price + 0.0005); 
+    
+    ObjectSetInteger(0, name, OBJPROP_COLOR, isBullish ? clrGreen : clrRed);
+    ObjectSetInteger(0, name, OBJPROP_WIDTH, 2);
+    ObjectSetString(0, name, OBJPROP_TOOLTIP, "Impulse");
 }
 
 //+------------------------------------------------------------------+
-//| Mitigation Manager                                               |
+//| Ongoing Management                                               |
 //+------------------------------------------------------------------+
 void CheckMitigation()
 {
-   // Iterate all objects with our prefix
    int total = ObjectsTotal(0, -1, -1);
-   // Loop backwards to allow deletion
    for(int i = total - 1; i >= 0; i--)
    {
       string name = ObjectName(0, i, -1, -1);
+      // Check prefix
       if(StringFind(name, Prefix) < 0) continue;
+      if(StringFind(name, "Db_") >= 0) continue; // Skip debugs
       
-      // Get Zone Coords
-      double price1 = ObjectGetDouble(0, name, OBJPROP_PRICE, 0); // Top/Bottom
-      double price2 = ObjectGetDouble(0, name, OBJPROP_PRICE, 1);
+      double zTop = ObjectGetDouble(0, name, OBJPROP_PRICE, 0); 
+      double zBot = ObjectGetDouble(0, name, OBJPROP_PRICE, 1);
       
-      double zHigh = MathMax(price1, price2);
-      double zLow  = MathMin(price1, price2);
+      double zHigh = MathMax(zTop, zBot);
+      double zLow  = MathMin(zTop, zBot);
       
-      // Determine Type from Name or Desc
-      string tooltip = ObjectGetString(0, name, OBJPROP_TOOLTIP);
-      bool isDemand = StringFind(tooltip, "Demand") >= 0;
-      bool isFresh  = StringFind(tooltip, "Fresh") >= 0;
+      string tip = ObjectGetString(0, name, OBJPROP_TOOLTIP);
+      bool isDemand = (StringFind(tip, "DEMAND") >= 0);
       
-      if(!isFresh) continue; // Already processed
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
       
-      // Current Price (Bid) Check
-      double lastPrice = SymbolInfoDouble(_Symbol, SYMBOL_LAST);
-      if(lastPrice == 0) lastPrice = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-      
-      // Check for Touch (Mitigation)
-      bool touched = (lastPrice <= zHigh && lastPrice >= zLow);
-      
-      // Check for Break (Invalidation)
-      // Demand: Price drops below zLow
-      // Supply: Price rises above zHigh
-      bool broken = (isDemand && lastPrice < zLow) || (!isDemand && lastPrice > zHigh);
-      
+      // 1. Invalidation Check
+      bool broken = (isDemand && bid < zLow) || (!isDemand && bid > zHigh);
       if(broken)
       {
-         // Kill invalid zones immediately
          ObjectDelete(0, name);
          continue;
       }
       
-      if(touched)
+      // 2. Mitigation Check
+      bool inside = (bid <= zHigh && bid >= zLow);
+      if(inside)
       {
-         if(InpRemoveTested)
-         {
-            ObjectDelete(0, name);
-         }
+         if(InpRemoveTested) ObjectDelete(0, name);
          else
          {
-            // Mark as Tested
-            ColorZone(name, isDemand, true);
-            // Optionally stop RAY_RIGHT to show it ends here
-            // ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false); 
-            // ObjectSetInteger(0, name, OBJPROP_TIME, 1, TimeCurrent());
+             ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_DOT);
+             ObjectSetInteger(0, name, OBJPROP_FILL, false); 
          }
       }
    }

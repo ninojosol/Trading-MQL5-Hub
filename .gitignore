@@ -1,0 +1,12 @@
+# Ignore compiled binaries
+*.ex5
+
+# Ignore logs
+*.log
+
+# Ignore OS files
+Desktop.ini
+Thumbs.db
+
+# Ignore build output folder
+_build/
